@@ -1,5 +1,5 @@
-import {App, normalizePath, TFile} from 'obsidian';
-import {PrunePluginSettings} from './types';
+import { App, normalizePath, TFile } from 'obsidian';
+import { PrunePluginSettings } from './types';
 
 export const BACKUP_FOLDER = 'prune-backup';
 export const ONE_MONTH_IN_MS = 30 * 24 * 60 * 60 * 1000;
@@ -9,11 +9,23 @@ export function getLinkedPaths(app: App): Set<string> {
 	const resolvedLinks = app.metadataCache.resolvedLinks;
 	for (const sourcePath in resolvedLinks) {
 		const targets = resolvedLinks[sourcePath];
-		for (const targetPath in targets) {
-			linked.add(targetPath);
+		if (!targets) continue;
+		const targetPaths = Object.keys(targets);
+		if (targetPaths.length > 0) {
+			linked.add(sourcePath);
+			for (const targetPath of targetPaths) {
+				linked.add(targetPath);
+			}
 		}
 	}
 	return linked;
+}
+
+export async function isNoteEmpty(app: App, file: TFile): Promise<boolean> {
+	if (file.stat.size === 0) return true;
+	if (file.stat.size > 10240) return false;
+	const content = await app.vault.read(file);
+	return content.trim().length === 0;
 }
 
 async function removeFile(app: App, file: TFile, settings: PrunePluginSettings): Promise<void> {
@@ -35,6 +47,64 @@ function isInBackupFolder(file: TFile): boolean {
 	return file.path.startsWith(BACKUP_FOLDER + '/');
 }
 
+export async function pruneVault(app: App, settings: PrunePluginSettings): Promise<number> {
+	const files = app.vault.getMarkdownFiles();
+	const paths = settings.protectLinkedNotes ? getLinkedPaths(app) : null;
+	const prefix = settings.untitledPrefix;
+
+	const oldNotesCutoff = settings.deleteOldNotes
+		? Date.now() - parseInt(settings.oldNotesAge) * ONE_MONTH_IN_MS
+		: null;
+
+	const folderCleanupCutoff = (settings.deleteFromFolder && settings.targetFolder)
+		? Date.now() - parseInt(settings.folderCleanupAge) * ONE_MONTH_IN_MS
+		: null;
+
+	let deleted = 0;
+
+	for (const file of files) {
+		if (isInBackupFolder(file)) continue;
+		if (paths && paths.has(file.path)) continue;
+
+		let shouldDelete = false;
+
+		// Rule 1: Untitled notes
+		if (settings.deleteUntitledNotes && prefix && isUntitled(file, prefix)) {
+			if (!settings.onlyIfEmpty || (await isNoteEmpty(app, file))) {
+				shouldDelete = true;
+			}
+		}
+
+		// Rule 2: Empty notes
+		if (!shouldDelete && settings.deleteEmptyNotes) {
+			if (await isNoteEmpty(app, file)) {
+				shouldDelete = true;
+			}
+		}
+
+		// Rule 3: Old notes
+		if (!shouldDelete && oldNotesCutoff !== null) {
+			if (file.stat.mtime < oldNotesCutoff) {
+				shouldDelete = true;
+			}
+		}
+
+		// Rule 4: Target folder cleanup
+		if (!shouldDelete && folderCleanupCutoff !== null && settings.targetFolder) {
+			if (file.parent?.path === settings.targetFolder && file.stat.mtime < folderCleanupCutoff) {
+				shouldDelete = true;
+			}
+		}
+
+		if (shouldDelete) {
+			await removeFile(app, file, settings);
+			deleted++;
+		}
+	}
+
+	return deleted;
+}
+
 export async function deleteUntitledNotes(app: App, settings: PrunePluginSettings, linkedPaths: Set<string> | null = null): Promise<number> {
 	const prefix = settings.untitledPrefix;
 	if (!prefix) return 0;
@@ -49,8 +119,7 @@ export async function deleteUntitledNotes(app: App, settings: PrunePluginSetting
 		if (paths && paths.has(file.path)) continue;
 
 		if (settings.onlyIfEmpty) {
-			const content = await app.vault.read(file);
-			if (content.trim().length > 0) continue;
+			if (!(await isNoteEmpty(app, file))) continue;
 		}
 
 		await removeFile(app, file, settings);
@@ -69,8 +138,7 @@ export async function deleteEmptyNotes(app: App, settings: PrunePluginSettings, 
 		if (isInBackupFolder(file)) continue;
 		if (paths && paths.has(file.path)) continue;
 
-		const content = await app.vault.read(file);
-		if (content.trim().length === 0) {
+		if (await isNoteEmpty(app, file)) {
 			await removeFile(app, file, settings);
 			deleted++;
 		}
